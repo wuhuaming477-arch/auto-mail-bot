@@ -51,7 +51,18 @@ CREATE TABLE IF NOT EXISTS instructions(
     check_low REAL,
     fill_price REAL,
     note TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    sell_symbol TEXT,
+    sell_name TEXT,
+    sell_shares REAL,
+    sell_price_low REAL,
+    sell_price_high REAL,
+    buy_symbol TEXT,
+    buy_name TEXT,
+    buy_shares REAL,
+    buy_price_low REAL,
+    buy_price_high REAL,
+    invalidate TEXT
 );
 CREATE TABLE IF NOT EXISTS trades(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,7 +84,26 @@ def _conn() -> sqlite3.Connection:
     c = sqlite3.connect(DB_PATH)
     c.row_factory = sqlite3.Row
     c.executescript(_SCHEMA)
+    _migrate(c)
     return c
+
+
+# SWITCH（转仓）新增列；老库用 ALTER TABLE 补齐，不丢数据
+_EXTRA_COLUMNS = {
+    "sell_symbol": "TEXT", "sell_name": "TEXT", "sell_shares": "REAL",
+    "sell_price_low": "REAL", "sell_price_high": "REAL",
+    "buy_symbol": "TEXT", "buy_name": "TEXT", "buy_shares": "REAL",
+    "buy_price_low": "REAL", "buy_price_high": "REAL",
+    "invalidate": "TEXT",
+}
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(instructions)")}
+    for name, typ in _EXTRA_COLUMNS.items():
+        if name not in cols:
+            c.execute(f"ALTER TABLE instructions ADD COLUMN {name} {typ}")
+    c.commit()
 
 
 def _now() -> str:
@@ -182,12 +212,18 @@ def save_instruction(d: dict) -> int:
     with _conn() as c:
         cur = c.execute(
             "INSERT INTO instructions(date, session, action, symbol, name, price_low, price_high,"
-            " shares, amount, stop_loss, take_profit, status, note, created_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " shares, amount, stop_loss, take_profit, status, note, created_at,"
+            " sell_symbol, sell_name, sell_shares, sell_price_low, sell_price_high,"
+            " buy_symbol, buy_name, buy_shares, buy_price_low, buy_price_high, invalidate)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 d["date"], d.get("session"), d["action"], d.get("symbol"), d.get("name"),
                 d.get("price_low"), d.get("price_high"), d.get("shares"), d.get("amount"),
                 d.get("stop_loss"), d.get("take_profit"), "pending", d.get("note"), _now(),
+                d.get("sell_symbol"), d.get("sell_name"), d.get("sell_shares"),
+                d.get("sell_price_low"), d.get("sell_price_high"),
+                d.get("buy_symbol"), d.get("buy_name"), d.get("buy_shares"),
+                d.get("buy_price_low"), d.get("buy_price_high"), d.get("invalidate"),
             ),
         )
         return int(cur.lastrowid)
@@ -238,3 +274,16 @@ def recent_instructions(limit: int = 6) -> list[dict]:
             "SELECT * FROM instructions ORDER BY date DESC, id DESC LIMIT ?", (limit,)
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def stats() -> dict:
+    """指令统计口径：executed（转仓两腿成交）与 filled（单腿成交）计入胜率分母；
+    missed（未触价）、sold_only（只卖出未买入）、blocked_t1（T+1 锁定）不计入，
+    因为这几类没有真正按计划建仓/离场。"""
+    with _conn() as c:
+        rows = c.execute("SELECT status, COUNT(*) AS n FROM instructions GROUP BY status").fetchall()
+    counts = {r["status"]: int(r["n"]) for r in rows}
+    counted = counts.get("executed", 0) + counts.get("filled", 0)
+    return {"counts": counts, "win_rate_denominator": counted,
+            "executed": counts.get("executed", 0), "filled": counts.get("filled", 0),
+            "missed": counts.get("missed", 0), "sold_only": counts.get("sold_only", 0)}
